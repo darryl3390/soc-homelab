@@ -11,6 +11,352 @@
 
 # Phase 2 — Segmented Architecture
 
+## Phase 2, Entry 015 — Session 15: Windows Event Pipeline Check (In Progress)
+
+**Date:** November 12, 2026
+**Status:** ⏸️ Partially complete — open item carried forward
+
+**Action:** Set out to generate and trace a full set of Windows Security events (account creation, failed logons, lockout, successful logon, admin logon, process creation, PowerShell script blocks) from WIN11 and DC01 into Wazuh.
+
+**Goal:** Confirm every event type a SOC analyst relies on is actually reaching the SIEM, not just being logged locally.
+
+---
+
+### What happened
+
+1. **Encoded PowerShell test (Event 4688 / 4104 / Sysmon 1).** Ran an encoded `-enc` command on WIN11. The first two attempts were typed by hand and failed: one wrong-case character (`Ac0` instead of `AC0`) and one extra character each corrupted the decoded output. Fixed by generating the string in PowerShell instead of retyping it:
+   ```powershell
+   $cmd = 'Write-Host "CySA practice"'
+   $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+   powershell -enc $enc
+   ```
+   This also shows why encoded commands use UTF-16LE ("Unicode") — the same reason CyberChef needs a UTF-16LE decode step (Entry 012).
+
+2. **Account creation (Event 4720) missing from Wazuh.** Searched `data.win.system.eventID: 4720` and got nothing. Worked through the possible causes in order:
+   - **Audit policy scope:** checked Group Policy Management. The `CySA - Audit and Logging` GPO is linked at the **domain root (homelab.local)**, so it applies to the Domain Controllers OU as well. Ruled out.
+   - **DC01 auditing at all:** Event Viewer on DC01 showed ten earlier 4720 events, so account-management auditing works. Ruled out.
+   - **Clock skew:** the newest 4720 was dated July 11, which looked like a wrong system clock. Checked DC01's clock: correct. Ruled out — the July event was an older test account.
+   - **Remaining explanation:** the test account for this session was never logged as created today (it was either not created or already existed).
+
+### Open item
+
+Create a fresh test account, confirm a same-day 4720 in DC01's Event Viewer, then confirm it in Wazuh. If it appears locally but not in Wazuh, check the DC01 agent's status and the Windows group's event channel configuration.
+
+---
+
+**Outcome:** Encoded-PowerShell telemetry generated successfully; the 4720 gap narrowed from four possible causes to one by elimination. Pipeline verification for account-management events carried forward.
+
+**Lesson learned:** Base64 is case-sensitive and unforgiving — one character changes the whole decoded result, which is why analysts copy encoded strings into CyberChef rather than retyping them. And "no results in the SIEM" has several possible causes (scope, local logging, clock, the event never happening); checking them in order of the data path finds the real one faster than guessing.
+
+**Real-world relevance:** Verifying that critical event IDs (4625, 4720, 4740, 4688) actually reach the SIEM is a standard SOC onboarding check. Detections are only as good as the telemetry underneath them.
+
+---
+
+## Phase 2, Entry 014 — Session 14: Recon Validation and Packet Analysis (Zenmap and Wireshark)
+
+**Date:** November 11, 2026
+**Status:** ✅ Complete — one security finding logged
+
+**Action:** Used Zenmap (from WIN11) and Wireshark (from Kali) to validate segmentation, identify server roles from open ports, and analyze DHCP, SYN scan, and beaconing traffic at the packet level.
+
+**Goal:** Verify the network behaves the way the design says it should, using the same tools and evidence an analyst would.
+
+---
+
+### Step 1 — Identify the network and scan it (WIN11, Zenmap)
+
+`nslookup dc01.homelab.local` → 10.10.20.10, so the AD_LAB network is 10.10.20.0/24.
+```
+nmap --top-ports 50 10.10.20.0/24
+```
+Result: **3 hosts up** — 10.10.20.1 (pfSense), 10.10.20.10 (DC01), 10.10.20.11 (WIN11, the scanning host itself).
+
+- DC01: 53, 135, 445 open; remaining ports **filtered** (Windows Firewall dropping probes).
+- WIN11: remaining ports **closed** (RST) — a host's own firewall doesn't block traffic to itself.
+
+### Step 2 — Confirm DC01's role and OS
+
+```
+nmap -p 53,88,135,389,445,464,636,3268 -O 10.10.20.10
+```
+All eight open: DNS, **Kerberos (88)**, RPC, **LDAP (389)**, SMB, kpasswd, LDAPS, **Global Catalog (3268)** — the port signature of a domain controller.
+
+OS detection guessed **Windows Server 2022 (96%)**; the server actually runs **Windows Server 2025**. Nmap also warned the result may be unreliable because it couldn't find both an open and a closed port. OS fingerprinting is a confidence-scored guess, not a fact.
+
+### Step 3 — Cross-zone check (AD_LAB → ATTACK)
+
+Quick scan of 10.10.10.0/24 from WIN11 returned **0 hosts up** — host discovery can't use ARP across subnets, and the probes got no replies. Re-ran against Metasploitable2 with discovery skipped:
+```
+nmap -Pn -T4 -F 10.10.10.50
+```
+Ports returned **filtered** — pfSense silently dropping AD_LAB → ATTACK traffic. **Segmentation verified.**
+
+### Step 4 — DHCP analysis (Kali, Wireshark)
+
+```bash
+sudo nmap --script broadcast-dhcp-discover -e eth0
+```
+Filter `dhcp`: only a **Discover** (src 0.0.0.0 → 255.255.255.255, UDP 68 → 67) with no Offer — **the ATTACK segment had no DHCP server** (hosts are static by design). Temporarily enabled pfSense DHCP on ATTACK (pool 10.10.10.100–150, outside the static range) and re-ran: one **Offer** received, with options 54 (server ID), 3 (router), and 6 (DNS) all matching pfSense. A second Offer with different values would indicate a rogue DHCP server, mitigated with DHCP snooping on a managed switch.
+
+### Step 5 — SYN scan on the wire
+
+```bash
+sudo nmap -sS -p 21,22,23,80,443,3389 10.10.10.50
+```
+- `tcp.flags.syn==1 && tcp.flags.ack==1` → **21, 22, 23, 80** answered SYN/ACK = open
+- `tcp.flags.reset==1` → **443, 3389** answered RST = closed
+- After each SYN/ACK, Kali's kernel sent a RST instead of completing the handshake — the "half-open" behavior that keeps `-sS` out of application logs (but not out of IDS alerts).
+
+### Step 6 — Simulated beaconing
+
+```bash
+while true; do curl -s http://10.10.10.50/ > /dev/null; sleep 10; done
+```
+`http.request` showed a 10-second interval; **Statistics → Conversations** showed 10.10.10.10 ↔ 10.10.10.50 as the top pair; **I/O Graphs** showed evenly spaced spikes against normal background traffic.
+
+---
+
+### Finding — pfSense web GUI reachable from the workstation segment
+
+The AD_LAB scan showed **TCP 80 and 443 open on 10.10.20.1** — the pfSense administration interface is reachable from the workstation network. Management interfaces should only be reachable from a management segment. Logged as a remediation item: restrict web GUI access with an AD_LAB rule (or move management to a dedicated interface).
+
+---
+
+**Outcome:** Segmentation, server roles, DHCP behavior, and port states all verified with packet-level evidence. One real misconfiguration found.
+
+**Lesson learned:** "0 hosts up" means discovery got no replies, not that nothing exists — `-Pn` separates "unreachable" from "filtered." Closed (RST) and filtered (no reply) are different answers, and the difference tells you whether a firewall is in the path.
+
+**Real-world relevance:** Validating segmentation from the attacker's side, spotting exposed management interfaces, and reading DHCP and TCP behavior in a packet capture are everyday network and SOC analyst tasks — and staples of performance-based certification exams.
+
+---
+
+## Phase 2, Entry 013 — Session 13: Analyst Tools on WIN11 and a BOTSv1 Attempt
+
+**Date:** November 10–11, 2026
+**Status:** ✅ Tools installed · ❌ BOTSv1 abandoned (dataset unavailable)
+
+**Action:** Installed Nmap/Zenmap and Autopsy on WIN11, staged a forensic practice image, and attempted to load Splunk's Boss of the SOC (BOTSv1) dataset.
+
+---
+
+### Step 1 — WIN11 tool installs
+
+- **Nmap + Zenmap + Npcap** (Nmap 7.99x self-installer) and **Autopsy**, both from installers downloaded on the Mac host and shared into WIN11 through a VirtualBox shared folder.
+- **NIST CFReDS "Hacking Case"** image (`.E01` + `.E02`) staged locally in `C:\Cases\HackingCase\` for later forensic practice.
+
+**Issue 1 — "The directory name is invalid."** The shared folder was named `HACKING CASE ` with a **trailing space**. macOS allows it; Windows doesn't. Renamed the folder without spaces.
+
+**Issue 2 — duplicate 4 KB files.** Each real file had a 4 KB twin — macOS AppleDouble metadata files (`._filename`). Ignored and not copied.
+
+**Practice adopted:** copied installers to `C:\Installers\` and ran them locally instead of from the shared folder, which avoids a whole category of installer failures.
+
+Snapshot: `Phase 2-entry013-zenmap-autopsy`.
+
+### Step 2 — BOTSv1 attempt (Splunk VM)
+
+The plan was to temporarily attach the Splunk VM to NAT and download the attack-only dataset directly.
+
+1. **`dhclient: command not found`** — current Ubuntu Server no longer ships it, and the VM's static netplan config wouldn't request an address on NAT. Assigned a temporary address by hand (each command needs its own `sudo`; it only applies to one command in an `&&` chain).
+2. **No internet even with an address.** The active NIC (`enp0s8`) was **Adapter 2**, and VirtualBox gives each adapter's NAT its own subnet: Adapter 1 uses 10.0.2.0/24, **Adapter 2 uses 10.0.3.0/24** (gateway 10.0.3.2, DNS 10.0.3.3). Reconfigured with the correct values; DNS still failed to resolve.
+3. **Dataset no longer available.** Testing the download from the Mac returned **Access Denied** for both the BOTSv1 and BOTSv3 S3 URLs. BOTS dropped; the Splunk VM was returned to the DEFENDER network (temporary settings cleared on reboot).
+
+**Replacement plan:** investigate self-generated attack traffic (Nmap and failed logons from Kali) across Splunk, Suricata, and Wazuh instead.
+
+---
+
+**Outcome:** Recon and forensic tooling ready on WIN11. BOTSv1 ruled out after confirming the dataset itself is no longer publicly accessible.
+
+**Lesson learned:** Know your hypervisor's defaults — VirtualBox's per-adapter NAT subnets explained a "correct" config that couldn't work. And cross-platform file transfers carry hidden traps (trailing spaces, metadata files) that are easy to miss.
+
+**Real-world relevance:** Moving tools and evidence between systems cleanly, and recognizing when an external dependency (here, a public dataset) is the actual blocker, are practical skills in any analyst or admin role.
+
+---
+
+## Phase 2, Entry 012 — Session 12: Kali Toolkit, DVWA, and CyberChef
+
+**Date:** November 8, 2026
+**Status:** ✅ Complete
+
+**Action:** Installed web testing and data-handling tools on Kali, confirmed DVWA on Metasploitable2, and built a reusable CyberChef recipe for encoded PowerShell.
+
+---
+
+### Step 1 — Package installs on an isolated segment
+
+`apt update` failed with `Temporary failure resolving 'http.kali.org'` — expected, because the ATTACK segment has no internet access by design. Rather than open a permanent pfSense rule from the attack box, **temporarily switched Kali's adapter to NAT**, installed packages, and switched back to the ATTACK internal network (verified `10.10.10.10` with `ip a`).
+
+```bash
+sudo apt install -y burpsuite zaproxy cyberchef jq
+```
+- `zenmap-kbx` is no longer in the Kali repositories — Zenmap was installed on WIN11 instead (Entry 013).
+- ZAP was missed on the first pass and needed a second NAT trip; jq was added on a later trip.
+- Launch-verified: Burp Suite, **ZAP 2.17.0**, jq, CyberChef.
+
+### Step 2 — DVWA
+
+`http://10.10.10.50/dvwa` on Metasploitable2 — logged in and set **DVWA Security: Low** for web testing practice.
+
+### Step 3 — CyberChef recipe for encoded PowerShell
+
+Test string decoded with **From Base64** alone produced text with a hidden character between every letter (null bytes). Adding **Decode text → UTF-16LE (1200)** produced clean output:
+```
+Write-Host "CySA practice"
+```
+Saved as a recipe: `PowerShell EncodedCommand`.
+
+### Step 4 — Display jitter (Kali and Ubuntu)
+
+Reduced by shutting down unused VMs and setting **Graphics Controller: VMSVGA**, **Video Memory: 256 MB**, and **3D Acceleration: off**.
+
+---
+
+**Outcome:** Web testing (Burp, ZAP, DVWA) and decoding (CyberChef, jq) toolkits operational without weakening the ATTACK segment's isolation.
+
+**Lesson learned:** PowerShell `-EncodedCommand` payloads are Base64 of **UTF-16LE** text — decoding Base64 alone leaves null bytes between characters. That pattern is itself a recognizable indicator.
+
+**Real-world relevance:** Decoding obfuscated PowerShell is one of the most common tasks in phishing and malware triage. Keeping an attack box off the internet except for controlled, temporary maintenance windows mirrors how real red-team and test environments are managed.
+
+---
+
+## Phase 2, Entry 011 — Session 11: Sysmon Telemetry into Wazuh and a First Alert Triage
+
+**Date:** November 8, 2026
+**Status:** ✅ Complete
+
+**Action:** Installed Sysmon on WIN11, confirmed its events reach Wazuh through the centralized Windows group configuration, and triaged a high-severity alert end to end.
+
+---
+
+### Step 1 — Sysmon install
+
+Sysmon64 installed on WIN11 from `C:\Tools\Sysmon` with the **SwiftOnSecurity** configuration (process creation, network connections, file creation, registry changes, DNS queries).
+
+### Step 2 — Getting to the dashboard (three side issues)
+
+1. **WIN11 couldn't reach the Wazuh dashboard** — no pfSense rule allows AD_LAB → DEFENDER on 443. Used Ubuntu Desktop, which has access, rather than widening the rule set.
+2. **"No API available to connect" / 20-second timeouts** — eight VMs running at once were starving the Wazuh server. Shutting down GRC, APT-Proxy, and Splunk (not needed for this session) fixed it immediately.
+3. **WIN11 resolution greyed out** — fixed by switching its graphics controller to **VBoxSVGA**.
+
+### Step 3 — Confirming Sysmon in Wazuh
+
+- The Windows group's `agent.conf` already contained the Sysmon event channel (`Microsoft-Windows-Sysmon/Operational`, `eventchannel` format) — no edit needed.
+- The first "A process was created" events turned out to be **Security Event 4688** (from the audit GPO, Entry 010), not Sysmon.
+- The Sysmon-only search initially returned nothing because of a zero-width time range and Lucene syntax (`and` must be uppercase in Lucene; the channel name needs quotes). Corrected query:
+  ```
+  data.win.system.channel:"Microsoft-Windows-Sysmon/Operational"
+  ```
+  Returned four Sysmon alerts from Win11Pro.
+- Wazuh only indexes events that match a rule at **level 3 or higher**, so routine Sysmon events (like launching Notepad) aren't stored as alerts. Splunk, by contrast, keeps everything it's sent — which is why both tools stay in the lab.
+
+### Step 4 — Alert triage: rule 92058 (level 12)
+
+> **Alert:** Wazuh rule 92058 (level 12), "Application Compatibility Database launched," Win11Pro.
+> **Context:** Sysmon Event ID 1. Application shimming via `sdbinst.exe` is a known persistence technique (MITRE ATT&CK **T1546.011**).
+> **Investigation:** Parent process `svchost.exe` (a Windows service host); the command line referenced an `.sdb` inside `C:\Windows\`. No user-initiated or scripting parent, and no user-writable path.
+> **Verdict:** False positive — consistent with Windows Update / compatibility maintenance.
+> **Action:** No escalation. Candidate for tuning if it recurs on a schedule.
+
+---
+
+**Outcome:** Sysmon endpoint telemetry flowing into Wazuh and verified with real events; first alert triaged to a documented verdict.
+
+**Lesson learned:** Check what an event actually is before drawing conclusions — the first "process created" events looked like Sysmon but came from a different log entirely. And a high severity score is a reason to investigate, not a verdict.
+
+**Real-world relevance:** Alert → context → evidence → verdict → action is the core loop of SOC Tier 1 work. Closing a high-severity alert as a documented false positive is as important as escalating a real one.
+
+---
+
+## Phase 2, Entry 010 — Session 10: Domain Audit Policy and Splunk Time Handling
+
+**Date:** November 2026
+**Status:** ✅ Audit policy complete · ⏸️ Splunk timestamp fix deferred
+
+**Action:** Built a domain-wide audit and logging GPO, and worked through a Splunk license expiration and a time zone mismatch in pfSense syslog data.
+
+---
+
+### Step 1 — `CySA - Audit and Logging` GPO (DC01)
+
+Linked at the **domain root (homelab.local)** so it applies to every OU, including Domain Controllers:
+- Advanced audit policy subcategories (logon, account management, process tracking, and others)
+- **Command line included in process creation events** — 4688 events show the full command line
+- **PowerShell script block logging** — Event 4104
+- "Force audit policy subcategory settings to override category settings" enabled, so the advanced settings take effect
+- Account lockout policy set at the domain level
+
+Where the events land: logon events (4624/4625/4672) on the machine logged into; authentication and lockout events (4740) and account creation (4720) on the DC.
+
+### Step 2 — Splunk license expired
+
+The Enterprise trial expired. Converted to **Splunk Free**: 500 MB/day of indexing, no alerting, no login screen. Fine for a lab. Splunk handles search and SPL practice; Wazuh handles alerting and endpoints.
+
+### Step 3 — "No results" for ET SCAN, and a time zone mismatch
+
+- The first search for Suricata alerts returned nothing — the cause was the time range, not missing data.
+- pfSense's **outer syslog header is in UTC** (21:45) while **Suricata's own timestamp inside the message is local time** (16:45), so events looked five hours off.
+- Measured indexing lag with `eval lag=_indextime-_time`. Fixed a `strftime` format typo (`%&M` → `%M`) along the way.
+- **Fix identified, not yet applied:** a `props.conf` stanza on the Splunk server for the pfSense host:
+  ```ini
+  [host::10.10.30.1]
+  TZ = UTC
+  ```
+  (An earlier draft set `TZ = America/New_York`, which was wrong — the header is UTC, so Splunk needs to be told the source is UTC.)
+
+---
+
+**Outcome:** Domain-wide security auditing in place and feeding both SIEMs. Splunk running on the Free license; the timestamp correction is documented and queued.
+
+**Lesson learned:** Timestamps are evidence. When one log line carries two different times, know which one the SIEM is parsing before trusting a timeline.
+
+**Real-world relevance:** Consistent time (NTP, UTC) across sources is the foundation of incident timelines. Audit policy design — what's logged, and where — decides what an investigation can prove later.
+
+---
+
+## Phase 2, Entry 009 — Session 9: Suricata IDS on pfSense (and a Broken Disk Path)
+
+**Date:** November 2026
+**Status:** ✅ Complete
+
+**Action:** Deployed Suricata IDS on pfSense and tuned it until real scan traffic produced real alerts. Also fixed a domain controller that wouldn't boot after reorganizing VMs.
+
+---
+
+### Step 0 — DC01 failed to start (VERR_FILE_NOT_FOUND)
+
+After grouping VMs in VirtualBox Manager, DC01 could no longer find its base disk. **Grouping VMs moves their folders on disk**, which broke DC01's registered disk path. Moved the base disk back to its expected location and used **Virtual Media Manager → Move** going forward. Rule: never move VM files in Finder — always use VirtualBox's own Move functions so registrations stay correct.
+
+### Step 1 — Install and enable
+
+Installed Suricata from the pfSense Package Manager. Enabled it in **alert-only (IDS) mode** on the **ATTACK** interface, then cloned the same settings to **AD_LAB**. Enabled "Send alerts to system log" so alerts flow to Splunk and Wazuh through existing syslog forwarding.
+
+### Step 2 — Zero alerts from a successful Nmap scan
+
+Two successful Nmap scans from Kali produced nothing. `suricata.log` showed only **386 rules loaded** — the built-in decoder and event rules. **No ET Open categories had been enabled.** Enabled the ET Open categories, updated rules, and restarted.
+
+### Step 3 — Fixing HOME_NET
+
+ET SCAN rules match traffic from `$EXTERNAL_NET` to `$HOME_NET`. The default Home Net included **every** local subnet, so traffic from the ATTACK segment counted as internal and the rules didn't match. Created an alias `LAB_HOME_NET` (10.10.20.0/24, 10.10.30.0/24) and a pass list `HomeNet_Lab`, and set it as the Home Net. Now the attack segment is "external" to the networks being protected.
+
+### Step 4 — Verified alerts
+
+Nmap scans now trigger ET SCAN signatures, including **SIDs 2001219, 2010935, 2010937, and 2010939**.
+
+Notes:
+- Traffic that crosses two monitored interfaces generates **duplicate alerts** (one per interface) — expected, and worth knowing when counting events.
+- The pfSense **time zone change only took effect after a reboot**; until then, alert timestamps were off.
+
+Snapshot: `Phase 2-entry009-pre-cysa-setup` (taken before this work began).
+
+---
+
+**Outcome:** Network IDS live on both protected segments, generating verified alerts on real reconnaissance traffic.
+
+**Lesson learned:** An IDS that's "running" isn't necessarily detecting anything. Rule count and network variables (HOME_NET) decide what it can see — check both before trusting silence.
+
+**Real-world relevance:** Tuning HOME_NET and rule categories is day-one work on any Suricata or Snort deployment, and "the scan worked but nothing alerted" is a classic detection-gap investigation.
+
+---
+
 ## Phase 2, Entry 008 — Session 8: Wazuh-to-Splunk Integration, Actually Verified and Fixed
 
 **Date:** August 27, 2026
