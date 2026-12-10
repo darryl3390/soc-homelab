@@ -2,7 +2,7 @@
  
 *Ordered newest first. New entries are added at the top of their phase's section going forward.*
 **Owner:** Darryl Briggs  
-**Goal:** Build a functioning enterprise-style network to develop hands-on cybersecurity and IT skills in support of CompTIA certifications and a career transition into GRC and cybersecurity engineering.  
+**Goal:** Build an enterprise-style SOC lab to develop hands-on detection, triage and documentation skills as a SOC analyst.  
 **Host:** iMac 2017 — Intel Core i7 — 48GB RAM — VirtualBox  
 **Domain:** homelab.local  
 **Architecture (current — Phase 2):** Segmented network behind pfSense — ATTACK, AD_LAB, and DEFENDER zones as isolated VirtualBox Internal Networks, with pfSense as the sole routing/firewall point between them. Splunk (SIEM), Wazuh (EDR/SIEM) and Eramba (GRC) run in the DEFENDER segment; Suricata (IDS) runs on pfSense, and Sysmon provides endpoint telemetry on WIN11. See Phase 2 entries below for the full build; Phase 1 entries document the original flat-network foundation this was built on top of.

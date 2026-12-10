@@ -91,5 +91,5 @@ Next: move these VMs onto Proxmox behind OPNsense, add a separate attack VLAN, a
  
 CompTIA CySA+ · Security+ · Network+ · A+ · PMP · MBA · M.S. Cybersecurity & Information Assurance (WGU, expected 2027) · PenTest+ (in progress)
  
-[LinkedIn](https://www.linkedin.com/in/darryl-briggs-mba-pmp-5893b5139) · darryl.briggs3390@gmail.com
+[LinkedIn](https://www.linkedin.com/in/darryl-briggs-cyber) · darryl.briggs3390@gmail.com
  
